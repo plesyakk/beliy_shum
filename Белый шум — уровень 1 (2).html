@@ -1,0 +1,718 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Белый шум — уровень 1</title>
+<link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+<script>
+/* Если в коде ошибка — она появится красной плашкой вверху страницы */
+window.onerror=function(m,s,l){var d=document.createElement('pre');d.style.cssText='color:#fff;background:#b00020;padding:10px;white-space:pre-wrap;margin:0';d.textContent='Ошибка: '+m+' (строка '+l+')';(document.body||document.documentElement).appendChild(d);};
+</script>
+<style>
+/* Тема страницы; сам игровой экран всегда в фиолетовой палитре концепта */
+:root{--bg:#f1e6ec;--fg:#2a1030;--acc:#c0407a;
+  box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#1d0f22;--fg:#fff3f6}}
+:root[data-theme="dark"]{--bg:#1d0f22;--fg:#fff3f6}
+html,body{margin:0}
+body{background:var(--bg);color:var(--fg);font-family:'Press Start 2P',monospace}
+#app{max-width:860px;margin:0 auto;padding:10px}
+#wrap{position:relative;background:#1d0f22;border-radius:6px;overflow:hidden}
+canvas{width:100%;height:auto;display:block;image-rendering:pixelated;touch-action:none;cursor:crosshair}
+/* Стартовый / финальный экран */
+#ov{position:absolute;top:0;left:0;right:0;bottom:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  background:rgba(40,10,44,.92);color:#fff3f6;text-align:center;padding:14px;overflow:auto;z-index:5;
+  font-size:clamp(7px,1.3vw,10px);line-height:1.8}
+#ov h1{font-size:clamp(12px,2.4vw,18px);margin:0 0 8px;font-weight:400}
+#ov p{max-width:600px;margin:5px 0}
+#ov ul{text-align:left;margin:4px 0;padding-left:18px}
+button{font-family:inherit;font-size:inherit;color:#fff3f6;background:rgba(170,76,118,.8);border:2px solid transparent;
+  padding:8px 10px;cursor:pointer;text-align:left;line-height:1.5}
+button.main{background:#c0407a;border-color:#f5e0cc;margin:10px 4px 0;text-align:center}
+/* Плеер: кассеты (слева внизу, как в концепте) */
+#tapes{position:absolute;left:1.5%;bottom:8%;display:flex;flex-direction:column;gap:5px;z-index:2;font-size:clamp(6px,1.1vw,9px)}
+.tape.on{border-color:#f5e0cc}
+/* Диалог: справа внизу — реплика Яна и карточки ответов */
+#talk{position:absolute;right:1.5%;bottom:2%;width:41%;max-height:50%;overflow:auto;display:flex;flex-direction:column;gap:6px;
+  z-index:2;font-size:clamp(6px,1.15vw,9.5px);line-height:1.6}
+#line{margin:0;padding:10px;background:rgba(160,70,110,.72);color:#fff3f6}
+#line:empty{display:none}
+#cards{display:flex;flex-direction:column;gap:6px}
+.card{border-color:#f5e0cc;background:rgba(150,60,100,.8)}
+.card.locked{opacity:.45;cursor:not-allowed}
+.card.ign{background:transparent;border-color:transparent;text-align:center}
+small{display:block;margin-top:8px;font-size:8px;line-height:1.6;opacity:.75}
+@media (max-width:640px){
+  #tapes,#talk{position:static;width:auto;max-height:none;margin:6px}
+  #tapes{flex-direction:row;flex-wrap:wrap}
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="wrap">
+    <canvas id="c" width="800" height="600"></canvas>
+    <div id="tapes"></div>
+    <div id="talk"><p id="line"></p><div id="cards"></div></div>
+    <div id="ov"></div>
+  </div>
+  <button class="main" id="rs" style="margin:8px 0">↻ Рестарт уровня</button>
+  <small>Наведите микрофон на розовый маркер и удерживайте кнопку мыши или палец. При гудке уберите микрофон от маркера. Значок «II» слева вверху — пауза.</small>
+</div>
+
+<script>
+/* ============ НАСТРОЙКИ ============ */
+const W = 800, H = 600;   // логическое поле 4:3 как в концепте; окно автобуса — левая часть (x < 470)
+const HOLD_SCALE = 0.4;   // по ГДД запись 20–30 с; в прототипе время сжато (30 с → 12 с). Поставьте 1 для полной длины
+const HIT_R = 34;         // радиус микрофона
+const HORN_R = 44;        // во время гудка микрофон ближе этого расстояния до маркера сбрасывает запись
+const HORN_T = 1.6;       // сколько секунд длится гудок
+
+/* Кассеты: цветовой фильтр сцены, звучание, «настроение» */
+const TAPES = {
+  ambient:  {name:'Эмбиент',   tint:'rgba(40,120,170,.32)', wave:'sine',     f:[110,165,220]},
+  postpunk: {name:'Пост-панк', tint:'rgba(170,30,90,.34)',  wave:'sawtooth', f:[82,123,164]},
+  indie:    {name:'Инди-рок',  tint:'rgba(225,150,40,.30)', wave:'triangle', f:[131,196,262]}
+};
+const TK = Object.keys(TAPES);
+
+/* Этапы маршрута (нарастание сложности по слайду «Прогрессия»).
+   hold — секунд записи по ГДД; move — скорость маркера (0 = статичный);
+   wind/horn — сила порывов и частота встречного транспорта; two — два звука сразу */
+const NOTES=[60,62,64,67,69,72,74,76,79,81];   // пианино: каждый пойманный звук — следующая нота мелодии
+const Z=(snd,hold,move,wind,horn,sp)=>({place:'Объездная',snd,hold,move,wind,horn,two:0,sp});
+const STAGES = [
+  Z('Шум трассы',20,0,0,0,{k:'n',f:350,q:.7,l:.25,d:.7,g:2.5}),
+  Z('Сверчки в траве',20,0,0,0,{k:'t',f:4200,l:11,d:1,lt:'square',g:.3}),
+  Z('Далёкий поезд',20,0,0,0,{k:'n',f:160,ft:'lowpass',l:2.4,d:.5,g:2}),
+  Z('Ветер в проводах',24,0,1,0,{k:'n',f:900,q:9,l:.3,d:.6,g:3}),
+  Z('Скрип дорожного знака',24,0,1,0,{k:'t',f:540,w:'sawtooth',q:4,l:.7,d:1,g:.5}),
+  Z('Лай собаки вдалеке',24,.6,1,0,{k:'n',f:750,q:3,l:1.8,d:1,lt:'square',g:2.5}),
+  Z('Шины по гравию',26,.6,1,1,{k:'n',f:3000,ft:'highpass',l:9,d:.9,lt:'square',g:.7}),
+  Z('Ночная птица',26,.8,1,1,{k:'t',f:1900,q:2,l:.9,d:1,lt:'square',g:.4}),
+  Z('Гул трансформатора',28,.8,1.2,1,{k:'t',f:100,ff:500,w:'sawtooth',ft:'lowpass',l:.2,d:.1,g:.9}),
+  Z('Звон шлагбаума',28,.8,1.2,1,{k:'t',f:880,l:1.4,d:1,lt:'square',g:.5})
+];
+
+/* Диалоги Яна после каждого этапа. Карточка: текст, нужная кассета (k),
+   минимальное доверие (min), прирост доверия (d), ответ Яна (r) */
+const c = (t,k,min,d,r)=>({t,k,min,d,r});
+const TALK = [
+  {q:'Ян: "Ты не знаешь по какому маршруту мы едем?"', a:[
+    c('Странно, этот автобус и не думает останавливаться','any',0,1,'Ага. На объездной он вообще не тормозит.'),
+    c('Мне всё равно куда.','postpunk',0,0,'Ясно. А мне — нет.')]},
+  {q:'Ян: Ты правда записываешь шум дороги? Зачем?', a:[
+    c('Город звучит как музыка.','ambient',0,2,'Хм… Я никогда так не слушал.'),
+    c('Нужен фон для джингла.','postpunk',0,1,'Звучит по-деловому.'),
+    c('Просто работа.','any',0,0,'Понял. Не мешаю.')]},
+  {q:'Ян: Мне ещё три посылки до конца кольца. Ты не устала?', a:[
+    c('Рядом с тобой тихо.','indie',0,2,'Это… приятно слышать.'),
+    c('Устала. Но шум не ждёт.','postpunk',0,1,'Тогда держись, коллега.'),
+    c('Не отвлекай, пожалуйста.','any',0,-1,'Ладно, молчу.')]},
+  {q:'Ян: Что играет у тебя в наушниках?', a:[
+    c('Дать послушать?','any',0,1,'Давай. Одним ухом.'),
+    c('Расскажу про эту группу.','indie',2,2,'Запишу название. Серьёзно.'),
+    c('Тишину, считай.','ambient',0,1,'Тишина, ага. Красиво.')]},
+  {q:'Ян: Слышишь, как гудят провода? Я к этому привык.', a:[
+    c('А мне кажется, они поют.','ambient',0,2,'Поют… Надо будет прислушаться.'),
+    c('Запишу — пригодится.','any',0,1,'Только не говори, что это для меня.')]},
+  {q:'Ян: В этих посылках не только вещи. Не спросишь, что внутри?', a:[
+    c('Расскажешь — когда захочешь.','ambient',3,3,'Спасибо. Это многое значит.'),
+    c('Мне не интересно.','any',0,-1,'Ну и ладно.'),
+    c('Дай угадаю по звуку.','postpunk',3,2,'Ха. Попробуй, звукорежиссёр.')]},
+  {q:'Ян: Ты всегда ездишь ночью одна?', a:[
+    c('С микрофоном не одна.','indie',0,2,'Хорошая компания, я думаю.'),
+    c('Ночью меньше помех.','any',0,1,'Кроме меня, да?')]},
+  {q:'Ян: Я бы тоже хотел что-нибудь записать. Только не знаю что.', a:[
+    c('Запиши, как смеётся близкий человек.','indie',3,2,'Это… неожиданно. Но запомню.'),
+    c('Начни с тишины.','ambient',0,2,'Тишины мне как раз не хватает.'),
+    c('Не советую, затягивает.','any',0,0,'Уже вижу.')]},
+  {q:'Ян: Слушай, а твой джингл — он про что?', a:[
+    c('Про дорогу и тех, кто в ней.','any',0,2,'Тогда там должно быть место для меня.'),
+    c('Пока не знаю. Ищу.','postpunk',0,1,'Искать — это тоже работа.')]},
+  {q:'Ян: Скоро шлагбаум и конец этого отрезка. Спасибо за компанию.', a:[
+    c('Запиши мой номер.','any',0,2,'Уже достаю телефон.'),
+    c('Включи радио — услышишь меня.','postpunk',4,2,'Включу. Обещаю.'),
+    c('Останься ещё на круг.','indie',6,4,'…Останусь. Ещё один круг.')]}
+];
+
+/* ============ СОСТОЯНИЕ ============ */
+const cv = document.getElementById('c'), g = cv.getContext('2d');
+const ov = document.getElementById('ov'), lineEl = document.getElementById('line'),
+      cardsEl = document.getElementById('cards'), tapesEl = document.getElementById('tapes');
+let S = {mode:'menu', tape:'ambient', t:0, scroll:0, ms:[], stage:0, samples:0, missed:0, trust:0, flash:0, msgT:0, car:null};
+const ptr = {x:W/2, y:H/2, down:false};
+const rnd = (a,b)=>a+Math.random()*(b-a);
+
+function reset(){
+  if(S.ms) S.ms.forEach(killSnd);
+  S = {mode:'play', phase:'intro', t:0, scroll:0, tape:'ambient', stage:0, ms:[], log:[],
+       samples:0, missed:0, trust:0, flash:0, msg:'', msgT:0,
+       gustIn:5, hornIn:12, car:null, lockT:0, hornT:0, hornId:0, wait:1.5};
+  lineEl.textContent = 'Ян дремлет, прижимая к себе коробку. Кольцевой автобус едет по ночному городу…';
+  cardsEl.innerHTML = ''; renderTapes();
+}
+
+/* ============ ЗВУК ============ */
+/* --- Музыка: каждая кассета — маленький генератор на WebAudio ---
+   Общая схема: голоса (осцилляторы с огибающей) -> шина кассеты -> master.
+   Реверберация (свёртка с затухающим шумом) и дилэй подмешиваются «отправками» (rev / dly). */
+let ac, master, conv, dly, noiseBuf, nextT = 0, step = 0;
+const bus = {}, inp = {};                       // bus — громкость кассеты, inp — её вход
+const mid = n => 440 * Math.pow(2, (n-69)/12);  // MIDI-нота -> частота
+
+function audioStart(){
+  try{
+    if(ac){ ac.resume(); return; }
+    ac = new (window.AudioContext||window.webkitAudioContext)();
+    const comp = ac.createDynamicsCompressor(); comp.connect(ac.destination);
+    master = ac.createGain(); master.gain.value = .7; master.connect(comp);
+    // реверберация: импульс — шум, затухающий ~3.5 с
+    conv = ac.createConvolver();
+    const len = Math.floor(ac.sampleRate*3.5), ir = ac.createBuffer(2, len, ac.sampleRate);
+    for(let ch=0; ch<2; ch++){ const d = ir.getChannelData(ch); for(let i=0;i<len;i++) d[i] = (Math.random()*2-1)*Math.pow(1-i/len, 2.5); }
+    conv.buffer = ir; const rg = ac.createGain(); rg.gain.value = .8; conv.connect(rg); rg.connect(master);
+    // дилэй с обратной связью (время подгоняется под темп кассеты)
+    dly = ac.createDelay(1); dly.delayTime.value = .3;
+    const fb = ac.createGain(); fb.gain.value = .38; dly.connect(fb); fb.connect(dly); dly.connect(master);
+    // шум для малого барабана и хэта
+    noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+    const nd = noiseBuf.getChannelData(0); for(let i=0;i<nd.length;i++) nd[i] = Math.random()*2-1;
+    // шины кассет (стартуют беззвучно, setTapeSound включает нужную)
+    for(const k of TK){ bus[k] = ac.createGain(); bus[k].gain.value = 0; bus[k].connect(master); inp[k] = bus[k]; }
+    // лёгкий овердрайв только для инди-рока
+    const sh = ac.createWaveShaper(), cur = new Float32Array(256);
+    for(let i=0;i<256;i++) cur[i] = Math.tanh((i/128-1)*2.5);
+    sh.curve = cur; sh.connect(bus.indie); /* овердрайв отключён: гитара чистая */
+    setInterval(sched, 50);
+    setTapeSound(S.tape);
+  }catch(e){}
+}
+
+/* Один голос: тон с атакой a, удержанием d и затуханием r, фильтром и отправками в реверб/дилэй */
+function voice(o){
+  const osc = ac.createOscillator(), gn = ac.createGain(), fl = ac.createBiquadFilter();
+  osc.type = o.type; osc.frequency.value = o.f; osc.detune.value = o.det || 0;
+  fl.type = o.ft || 'lowpass'; fl.frequency.value = o.lp || 4000;
+  osc.connect(fl); fl.connect(gn);
+  const t = o.t, a = o.a || .01, r = o.r || .2, d = Math.max(o.d, a+.01);
+  gn.gain.setValueAtTime(.0001, t); gn.gain.linearRampToValueAtTime(o.v, t+a);
+  gn.gain.setValueAtTime(o.v, t+d); gn.gain.exponentialRampToValueAtTime(.0001, t+d+r);
+  gn.connect(inp[o.k]);
+  if(o.rev){ const s = ac.createGain(); s.gain.value = o.rev; gn.connect(s); s.connect(conv); }
+  if(o.dly){ const s = ac.createGain(); s.gain.value = o.dly; gn.connect(s); s.connect(dly); }
+  osc.start(t); osc.stop(t+d+r+.05);
+}
+function kick(k, t, v){                          // бочка: быстро падающий по высоте синус
+  const o = ac.createOscillator(), gn = ac.createGain();
+  o.frequency.setValueAtTime(130, t); o.frequency.exponentialRampToValueAtTime(45, t+.12);
+  gn.gain.setValueAtTime(v, t); gn.gain.exponentialRampToValueAtTime(.0001, t+.28);
+  o.connect(gn); gn.connect(inp[k]); o.start(t); o.stop(t+.3);
+}
+function hit(k, t, v, ft, f, d){                 // шумовой удар: снейр (bandpass) или хэт (highpass)
+  const s = ac.createBufferSource(), fl = ac.createBiquadFilter(), gn = ac.createGain();
+  s.buffer = noiseBuf; fl.type = ft; fl.frequency.value = f;
+  gn.gain.setValueAtTime(v, t); gn.gain.exponentialRampToValueAtTime(.0001, t+d);
+  s.connect(fl); fl.connect(gn); gn.connect(inp[k]); s.start(t); s.stop(t+d+.02);
+}
+
+/* Партии. play(s, t): s — номер 16-й доли, t — время старта; sd — длительность одной 16-й */
+const AMB = [[45,57,64,67,71],[41,57,60,64,67],[48,55,64,67,71],[43,55,62,66,69]];   // Am9 · Fmaj9 · Cmaj7 · Gmaj9
+const PBASS = [45,41,38,40];                                                         // Am · Fmaj7 · Dm · Em7
+const PGTR = [[64,69,72,69,64,69,72,76],[65,69,72,69,65,69,72,76],[62,65,69,65,62,65,69,74],[64,67,71,67,64,67,71,74]];
+const IPAT = [{b:43,n:[55,59,62]},{b:40,n:[55,59,64]},{b:48,n:[52,55,59]},{b:50,n:[54,57,62]}];  // G · Em · Cmaj7 · D
+
+/* Настоящий «щипок» гитарной струны — алгоритм Карплюса—Стронга:
+   короткий шум зацикливается в кольцо и усредняется, получается затухающий струнный тон.
+   Буфер каждой ноты считается один раз и кэшируется. soft — «мягкость» (больше = теплее, нейлоновее),
+   decay — длина звучания, lp — яркость, rev/dly — отправки в реверб/дилэй. */
+const plucks = {};
+function pluck(k, f, t, v, o){
+  const key = k + f.toFixed(1);
+  let buf = plucks[key];
+  if(!buf){
+    const sr = ac.sampleRate, n = Math.floor(sr*3), N = Math.max(2, Math.round(sr/f));
+    buf = ac.createBuffer(1, n, sr);
+    const d = buf.getChannelData(0), ring = new Float32Array(N);
+    for(let i=0;i<N;i++) ring[i] = Math.random()*2-1;
+    for(let q=0;q<(o.soft||0);q++) for(let i=N-1;i>0;i--) ring[i] = (ring[i]+ring[i-1])/2;   // смягчаем «атаку»
+    let mx = 0; for(let i=0;i<N;i++) mx = Math.max(mx, Math.abs(ring[i]));
+    for(let i=0;i<N;i++) ring[i] /= (mx||1);
+    let j = 0;
+    for(let i=0;i<n;i++){ const nx = (j+1)%N; d[i] = ring[j]; ring[j] = (ring[j]+ring[nx])*.5*o.decay; j = nx; }
+    plucks[key] = buf;
+  }
+  const s = ac.createBufferSource(), fl = ac.createBiquadFilter(), gn = ac.createGain();
+  s.buffer = buf; fl.type = 'lowpass'; fl.frequency.value = o.lp || 3000; gn.gain.value = v;
+  s.connect(fl); fl.connect(gn); gn.connect(inp[k]);
+  if(o.rev){ const r = ac.createGain(); r.gain.value = o.rev; gn.connect(r); r.connect(conv); }
+  if(o.dly){ const r = ac.createGain(); r.gain.value = o.dly; gn.connect(r); r.connect(dly); }
+  s.start(t);
+}
+
+const MUS = {
+  // ЭМБИЕНТ: длинные аккорды (8 с), медленная атака, огромный реверб, ни ритма, ни ударов
+  ambient:{sd:.5, play(s,t){
+    if(s%16) return;
+    AMB[(s/16)%4].forEach((n,i)=> voice({k:'ambient', f:mid(n), t:t+i*.35, d:6.5, a:2.5, r:3.5,
+      type:i%2?'triangle':'sine', lp:1100, v:.045, rev:.9, det:i*3-6}));
+  }},
+  // ПОСТ-ПАНК (120 bpm, ля минор): ровный сухой бас октавами, тонкий холодный перебор с коротким эхом,
+  // сдержанный бит (бочка, тихий рабочий, хэт). Без перегруза, питч-шифта и «стены» звука; всё тихо, фоном
+  postpunk:{sd:.125, play(s,t){
+    const bar = Math.floor(s/16)%4, p = s%16;
+    if(p%2===0){
+      const i = p/2, root = PBASS[bar] + (i%2 ? 12 : 0) + (i===7 && bar%2 ? 7 : 0);
+      voice({k:'postpunk', f:mid(root), t, d:.15, a:.008, r:.06, type:'sawtooth', lp:380, v:i%2 ? .08 : .1});   // бас
+      pluck('postpunk', mid(PGTR[bar][i]+(i%4===3 ? 12 : 0)), t, .13, {decay:.9975, soft:0, lp:4800, dly:.3, rev:.15});   // звонкий перебор
+      hit('postpunk', t, p%4===2 ? .012 : .007, 'highpass', 7500, .03);                                                 // хэт
+    }
+    if(p===0||p===8) kick('postpunk', t, .15);
+    if(p===4||p===12) hit('postpunk', t, .035, 'bandpass', 1800, .09);                                                  // рабочий
+  }},
+  // ИНДИ-РОК → спокойная акустическая гитара (76 bpm): мягкий перебор G · Em · Cmaj7 · D,
+  // тёплый нейлоновый тембр, лёгкий реверб, без ударных
+  indie:{sd:.197, play(s,t){
+    const bar = Math.floor(s/16)%4, p = s%16, c = IPAT[bar];
+    if(p%2===0){
+      const pat = [c.b, c.n[0], c.n[1], c.n[2], c.n[1], c.n[2], c.n[1], c.n[0]];
+      pluck('indie', mid(pat[p/2]), t + Math.random()*.012, .3, {decay:.9988, soft:3, lp:2800, rev:.4, dly:.12});
+    }
+    if(p===0) voice({k:'indie', f:mid(c.b), t, d:3, a:.8, r:1.5, type:'triangle', lp:500, v:.05, rev:.3});
+  }}
+};
+
+/* Планировщик: заранее (на ~0.25 с вперёд) расставляет ноты текущей кассеты */
+function sched(){
+  if(!ac || !MUS[S.tape]) return;
+  const T = MUS[S.tape];
+  while(nextT < ac.currentTime + .25){ T.play(step, nextT); step++; nextT += T.sd; }
+}
+function setTapeSound(k){                         // смена кассеты: плавный кроссфейд шин, партия с начала
+  if(!ac) return;
+  for(const x of TK) bus[x].gain.setTargetAtTime(x===k ? 1 : 0, ac.currentTime, .35);
+  dly.delayTime.value = MUS[k].sd * 3;            // дилэй = три 16-х (пунктирная восьмая)
+  step = 0; nextT = ac.currentTime + .1;
+}
+function blip(freq, when, dur){            // короткий тон (для джингла)
+  if(!ac) return;
+  const o = ac.createOscillator(), gn = ac.createGain();
+  o.frequency.value = freq; o.type = 'triangle'; o.connect(gn); gn.connect(ac.destination);
+  const t0 = ac.currentTime + when;
+  gn.gain.setValueAtTime(.0001, t0); gn.gain.exponentialRampToValueAtTime(.15, t0+.02);
+  gn.gain.exponentialRampToValueAtTime(.0001, t0+dur); o.start(t0); o.stop(t0+dur+.05);
+}
+function playJingle(){                     // джингл собирается из записанных сэмплов
+  const base = [262,330,392,523,659];
+  S.log.forEach((e,i)=>{ if(e.ok){ blip(base[i],i*.35,.5); blip(base[i]*1.5,i*.35+.15,.4); } });
+}
+
+/* --- Звуки маркеров: каждый маркер звучит, пока его не поймали; ближе микрофон — громче, положение задаёт панораму --- */
+function mkSnd(sp){
+  if(!ac) return null;
+  try{
+    const src = sp.k==='n' ? ac.createBufferSource() : ac.createOscillator();
+    if(sp.k==='n'){ src.buffer = noiseBuf; src.loop = true; } else { src.type = sp.w||'sine'; src.frequency.value = sp.f; }
+    const fl = ac.createBiquadFilter(); fl.type = sp.ft||'bandpass'; fl.frequency.value = sp.ff||sp.f; fl.Q.value = sp.q||1;
+    const am = ac.createGain(); am.gain.value = 1-sp.d/2;
+    const lf = ac.createOscillator(), lg = ac.createGain(); lf.type = sp.lt||'sine'; lf.frequency.value = sp.l; lg.gain.value = sp.d/2;
+    lf.connect(lg); lg.connect(am.gain);
+    const out = ac.createGain(); out.gain.value = 0;
+    const pan = ac.createStereoPanner ? ac.createStereoPanner() : null;
+    src.connect(fl); fl.connect(am); am.connect(out);
+    if(pan){ out.connect(pan); pan.connect(master); } else out.connect(master);
+    src.start(); lf.start(); return {out, pan, src, lf};
+  }catch(e){ return null; }
+}
+function killSnd(m){
+  if(!m.snd) return;
+  try{ const t = ac.currentTime; m.snd.out.gain.setTargetAtTime(0,t,.05); m.snd.src.stop(t+.4); m.snd.lf.stop(t+.4); }catch(e){}
+  m.snd = null;
+}
+function updSnd(){
+  if(!ac || !S.ms) return;
+  S.ms.forEach(m=>{
+    if(!m.snd || m.done) return;
+    const d = Math.hypot(ptr.x-(m.x+m.jx), ptr.y-(m.y+m.jy)), nr = Math.max(0,1-d/280);
+    let v = .04 + .5*nr*nr; if(ptr.down && d<HIT_R) v += .12;
+    if(S.hornT>0) v = 0;                                         // гудок забирает весь звук
+    m.snd.out.gain.setTargetAtTime(v*(m.sg||1), ac.currentTime, .08);
+    if(m.snd.pan) m.snd.pan.pan.value = Math.max(-1,Math.min(1,(m.x-235)/260));
+  });
+}
+function piano(n){                                               // пойманный звук → нота пианино с квинтой
+  if(!ac) return; const t = ac.currentTime;
+  [[n,0,.3],[n+7,.14,.2],[n-12,0,.18]].forEach(([nt,dl,v])=>{
+    for(let i=1;i<=5;i++){
+      const o = ac.createOscillator(), gn = ac.createGain();
+      o.frequency.value = mid(nt)*i*(1+.0006*i*i);
+      gn.gain.setValueAtTime(.0001,t+dl); gn.gain.exponentialRampToValueAtTime(v/i,t+dl+.008);
+      gn.gain.exponentialRampToValueAtTime(.0001,t+dl+2.4/i);
+      o.connect(gn); gn.connect(master);
+      if(conv){ const r = ac.createGain(); r.gain.value = .3; gn.connect(r); r.connect(conv); }
+      o.start(t+dl); o.stop(t+dl+2.6/i);
+    }
+  });
+}
+function hornSound(){
+  if(!ac) return; const t = ac.currentTime, gn = ac.createGain(), fl = ac.createBiquadFilter();
+  fl.type = 'lowpass'; fl.frequency.value = 1800;
+  gn.gain.setValueAtTime(.0001,t); gn.gain.exponentialRampToValueAtTime(.2,t+.03); gn.gain.setValueAtTime(.2,t+.9); gn.gain.exponentialRampToValueAtTime(.0001,t+1.1);
+  [392,494].forEach(f=>{ const o = ac.createOscillator(); o.type = 'sawtooth'; o.frequency.value = f; o.connect(fl); o.start(t); o.stop(t+1.2); });
+  fl.connect(gn); gn.connect(master);
+}
+function whiteNoise(){
+  if(!ac) return; const s2 = ac.createBufferSource(), gn = ac.createGain(); s2.buffer = noiseBuf;
+  gn.gain.setValueAtTime(.2,ac.currentTime); gn.gain.linearRampToValueAtTime(0,ac.currentTime+1); s2.connect(gn); gn.connect(master); s2.start();
+}
+
+/* ============ КАССЕТЫ И ДИАЛОГ ============ */
+function renderTapes(){
+  tapesEl.innerHTML = '';
+  for(const k of TK){
+    const b = document.createElement('button');
+    b.className = 'tape' + (k===S.tape ? ' on' : '');
+    b.textContent = '№' + (TK.indexOf(k)+1) + ' ' + TAPES[k].name;
+    b.onclick = ()=>{ if(S.mode!=='play') return; S.tape = k; setTapeSound(k); renderTapes(); if(S.phase==='ask') renderCards(); };
+    tapesEl.appendChild(b);
+  }
+}
+function ask(){
+  S.phase = 'ask'; lineEl.textContent = TALK[S.stage].q; renderCards();
+}
+function renderCards(){
+  cardsEl.innerHTML = '';
+  TALK[S.stage].a.forEach(cd=>{
+    let why = '';
+    if(cd.k!=='any' && cd.k!==S.tape) why = '🔒 Нужна кассета: ' + TAPES[cd.k].name;
+    else if(S.trust < cd.min) why = '🔒 Нужно больше доверия';
+    const b = document.createElement('button');
+    b.className = 'card' + (why ? ' locked' : '');
+    b.textContent = why || cd.t;
+    b.onclick = ()=>{ if(!why) answer(cd); };
+    cardsEl.appendChild(b);
+  });
+  const ig = document.createElement('button');            // вариант «Игнорировать» из концепта: ничего не меняет
+  ig.className = 'card ign'; ig.textContent = '*Игнорировать*';
+  ig.onclick = ()=> answer({t:'*молча смотрит в окно*', d:0, r:'Ян пожимает плечами.'});
+  cardsEl.appendChild(ig);
+}
+function answer(cd){
+  if(S.phase!=='ask' || S.mode!=='play') return;
+  if(S.lockT > 0){ say('📯 Гудок заглушил разговор…'); return; }   // гудок «ломает» диалог
+  S.trust = Math.max(0, S.trust + cd.d);
+  lineEl.textContent = 'Лина: «' + cd.t + '» — ' + cd.r;
+  cardsEl.innerHTML = ''; S.phase = 'after'; S.wait = 2.6;
+}
+
+/* ============ ВВОД ============ */
+function setPtr(e){
+  const r = cv.getBoundingClientRect();
+  ptr.x = (e.clientX - r.left) * W / r.width; ptr.y = (e.clientY - r.top) * H / r.height;
+}
+cv.addEventListener('pointerdown', e=>{
+  setPtr(e);
+  if(S.mode==='play' && ptr.x<90 && ptr.y<90){            // клик по значку «II» — пауза
+    paused = !paused; if(ac){ paused ? ac.suspend() : ac.resume(); } return;
+  }
+  ptr.down = true; cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener('pointermove', setPtr);
+cv.addEventListener('pointerup', ()=>{ ptr.down = false; });
+cv.addEventListener('pointercancel', ()=>{ ptr.down = false; });
+
+/* ============ ЛОГИКА ============ */
+function say(t){ S.msg = t; S.msgT = 1.8; }
+
+function startStage(){                      // создаём маркеры этапа
+  const st = STAGES[S.stage]; S.phase = 'play'; S.ms = [];
+  const n = st.two ? 2 : 1;
+  for(let i=0;i<n;i++){
+    const pri = st.two && i===0;            // приоритетный звук (★): короткий, но даёт больше доверия
+    S.ms.push({x: st.move ? 440-i*70 : rnd(70,400), y: rnd(170,380), p:0, kx:0, ky:0, jx:0, jy:0,
+               fav: TK[Math.floor(Math.random()*3)], pri, age:0, done:null,
+               life: st.hold*HOLD_SCALE + (pri ? 7 : 26)});
+  }
+  S.ms.forEach(m=>{ m.sg = st.sp.g||1; m.snd = mkSnd(st.sp); });
+  lineEl.textContent = 'Этап ' + (S.stage+1) + '/' + STAGES.length + ': ' + st.place + '. Лови «' + st.snd + '».';
+  cardsEl.innerHTML = '';
+}
+
+function update(dt){
+  S.t += dt; S.scroll += dt*90; if(S.msgT>0) S.msgT -= dt;
+  if(S.flash>0) S.flash -= dt; if(S.lockT>0) S.lockT -= dt; if(S.hornT>0) S.hornT -= dt;
+  const st = STAGES[S.stage];
+
+  // --- смена фаз: интро → запись → разговор → следующий этап ---
+  if(S.phase==='intro'){ S.wait -= dt; if(S.wait<=0) startStage(); }
+  if(S.phase==='talkwait'){ S.wait -= dt; if(S.wait<=0) ask(); }
+  if(S.phase==='after'){
+    S.wait -= dt;
+    if(S.wait<=0){
+      if(++S.stage >= STAGES.length) return endLevel();
+      startStage();
+    }
+  }
+
+  if(S.phase==='play'){
+    // ВЕТЕР: порыв толкает маркеры и сбивает «частоту»
+    if(st.wind){ S.gustIn -= dt; if(S.gustIn<=0){
+      S.gustIn = rnd(8,12)/st.wind; say('💨 Порыв ветра!');
+      S.ms.forEach(m=>{ if(!m.done){ m.kx = 60*st.wind; m.ky = (Math.random()<.5?-1:1)*rnd(60,100)*st.wind; } });
+    }}
+    // ВСТРЕЧНЫЙ ТРАНСПОРТ: фары и гудок — сброс записи и тишина в диалоге
+    if(st.horn){ S.hornIn -= dt; if(S.hornIn<=0 && !S.car){ S.car = {x:W+350, honked:false}; S.hornIn = rnd(14,20)/st.horn; } }
+    if(S.car){
+      S.car.x -= 300*dt;
+      if(!S.car.warned){ S.car.warned = true; say('Фары! Приготовься убрать микрофон'); }
+      if(!S.car.honked && S.car.x < W*.55){
+        S.car.honked = true; S.flash = .5; S.lockT = HORN_T; S.hornT = HORN_T; S.hornId++; hornSound();
+        say('ГУДОК! Убери микрофон от маркера!'); S.msgT = HORN_T;
+      }
+      if(S.car.x < -200) S.car = null;
+    }
+    // маркеры: движение, ГУЛ ДВИГАТЕЛЯ (дрожь), запись
+    const need = st.hold*HOLD_SCALE;
+    let best = null, bd = 1e9;              // микрофон один: пишем ближайший маркер
+    S.ms.forEach(m=>{
+      if(m.done) return;
+      m.age += dt; m.x -= st.move*14*dt;
+      m.x += m.kx*dt; m.y += m.ky*dt; m.kx *= 1-2*dt; m.ky *= 1-2*dt;
+      m.x = Math.min(m.x, 450); m.y = Math.max(120, Math.min(498 - m.x*.51, m.y));   // маркер живёт в окне и выше подоконника
+      m.jx = Math.sin(S.t*17+m.y)*4 + Math.sin(S.t*9)*3; m.jy = Math.cos(S.t*13)*4 + Math.sin(S.t*7)*3;
+      const d = Math.hypot(ptr.x-(m.x+m.jx), ptr.y-(m.y+m.jy));
+      if(d < bd){ bd = d; best = m; }
+    });
+    S.ms.forEach(m=>{
+      if(m.done) return;
+      if(S.hornT > 0){
+        // ГУДОК: запись стоит на месте. Микрофон рядом с маркером — прогресс сбрасывается,
+        // отвели в сторону — прогресс сохраняется
+        if(m.p>0 && S.hornT < HORN_T-.4 && m.hornId!==S.hornId && Math.hypot(ptr.x-(m.x+m.jx), ptr.y-(m.y+m.jy)) < HORN_R){
+          m.hornId = S.hornId; m.p *= .5; say('Потеряна половина записи! Отведи микрофон');   // штраф один раз за гудок, первые 0.4 с — на реакцию
+        }
+      } else {
+        const rate = S.tape===m.fav ? 1 : .5; // не та кассета глушит звук — запись вдвое медленнее
+        if(m===best && ptr.down && bd<HIT_R) m.p += dt/need*rate;
+        else m.p = Math.max(0, m.p - dt/need*.5);
+      }
+      if(m.p >= 1){ m.done = 'ok'; S.samples++; killSnd(m); piano(NOTES[S.stage]); S.trust += m.pri ? 2 : 1; say('✅ Сэмпл записан!'); }
+      else if(m.x < 20 || m.age > m.life){ m.done = 'gone'; killSnd(m); say('❌ Звук упущен'); }
+    });
+    if(S.ms.every(m=>m.done)){               // этап закончен
+      const ok = S.ms.some(m=>m.done==='ok');
+      if(!ok) S.missed++;
+      S.log.push({snd:st.snd, place:st.place, ok});
+      S.phase = 'talkwait'; S.wait = 1.4; S.car = null;
+    }
+  }
+
+}
+
+function endLevel(){
+  S.phase = 'end'; S.stage = STAGES.length-1; S.ms = []; S.car = null; cardsEl.innerHTML = '';
+  lineEl.textContent = S.samples===0 ? 'Конец отрезка. На кассету записался только белый шум — стоит переиграть уровень.'
+    : 'Конец отрезка. На кассете '+S.samples+' из '+STAGES.length+' звуков. Можно переиграть и поймать остальные.';
+  if(S.samples===0) whiteNoise();
+  const b = document.createElement('button'); b.className = 'card'; b.textContent = '↻ Переиграть уровень'; b.onclick = start; cardsEl.appendChild(b);
+}
+function start(){ paused = false; reset(); audioStart(); setTapeSound(S.tape); ov.style.display = 'none'; }
+
+/* ============ ОТРИСОВКА (пиксель-арт по концепту) ============
+   Сцену рисуем в маленький буфер 200×150 и растягиваем без сглаживания — получается крупный пиксель.
+   Текст интерфейса рисуем поверх уже в полном разрешении пиксельным шрифтом. */
+const lo = document.createElement('canvas'); lo.width = W/4; lo.height = H/4;
+const pc = lo.getContext('2d');
+let paused = false;
+const FONT = '"Press Start 2P", monospace';
+if(document.fonts) document.fonts.load('12px "Press Start 2P"', 'Диктофон Этап 0123');
+const R = (c,x,y,w,h)=>{ pc.fillStyle = c; pc.fillRect(x,y,w,h); };                   // прямоугольник
+const C = (c,x,y,r)=>{ pc.fillStyle = c; pc.beginPath(); pc.arc(x,y,r,0,7); pc.fill(); }; // круг
+const P = (c,a)=>{ pc.fillStyle = c; pc.beginPath(); pc.moveTo(a[0],a[1]); for(let i=2;i<a.length;i+=2) pc.lineTo(a[i],a[i+1]); pc.closePath(); pc.fill(); }; // многоугольник
+const PER = 900;                                                  // период повторения уличных предметов
+function item(ox, fn){ const x = (((ox - S.scroll*.4) % PER) + PER) % PER; fn(x); fn(x-PER); }   // предмет едет влево и зацикливается
+function txt(s, x, y, size, align){                               // белый текст с фиолетовой обводкой, как в концепте
+  g.font = size+'px '+FONT; g.textAlign = align||'left'; g.lineJoin = 'round';
+  g.lineWidth = 5; g.strokeStyle = '#4a0f44'; g.strokeText(s,x,y);
+  g.fillStyle = '#fff3f6'; g.fillText(s,x,y);
+}
+const TAPE_LED = {ambient:'#4aa3d0', postpunk:'#d03a7a', indie:'#e0a030'};
+
+function draw(){
+  pc.setTransform(.25,0,0,.25,0,0); pc.clearRect(0,0,W,H);
+
+  // --- ОКНО: вечерняя улица (всё, что едет, обрезано по окну) ---
+  R('#842674',0,0,470,600);                                        // фиолетовая стена
+  R('#b3b98a',0,372,470,36); R('#efc0a4',0,404,470,200);           // трава и тротуар
+  pc.save(); pc.beginPath(); pc.rect(0,0,470,600); pc.clip();
+  item(120, x=>{                                                   // забор за деревом и трава у обочины
+    for(let i=0;i<8;i++){ R('#6a3a5a',x+i*62,332,8,52); R('#8a5a7a',x+i*62,332,3,52); }
+    R('#6a3a5a',x,346,490,5); R('#6a3a5a',x,366,490,4);
+    for(let i=0;i<14;i++) R('#8a9a5e',x+i*36+8,366,4,10+(i%3)*4);
+  });
+  item(0, x=>{                                                     // дерево
+    R('#5a2a2a',x+40,120,26,330); R('#7a3a3a',x+48,120,8,330);
+    [[70,60,64],[150,100,56],[40,150,48],[120,170,46]].forEach(b=>C('#d4c481',x+b[0],b[1],b[2]));
+    [[100,90,22],[60,120,18],[150,140,20]].forEach(b=>C('#8a3a6a',x+b[0],b[1],b[2]));
+  });
+  item(200, x=>{                                                   // граффити, мусорный бак и кекс
+    [[10,230,8,60],[10,230,36,8],[10,258,30,8],[50,230,8,60],[70,236,30,8],[70,262,30,8]].forEach(r=>R('#25ab98',x+r[0],r[1],r[2],r[3]));
+    R('#6e5a78',x+60,330,64,100); R('#8a7a98',x+54,322,76,14);
+    R('#a05a28',x+150,372,40,44); R('#e0903a',x+146,356,48,22);
+  });
+  item(350, x=>{                                                   // магазин SHOP с полосатым навесом
+    R('#e3b0c0',x,40,230,340); R('#c4303a',x+20,8,190,64);
+    pc.font = 'bold 44px monospace'; pc.fillStyle = '#ffe8ee'; pc.fillText('SHOP',x+44,55);
+    for(let i=0;i<8;i++) R(i%2?'#ffe8ee':'#c4303a',x+20+i*26,112,26,34);
+    R('#f3b48a',x+60,150,90,230); R('#a9d6c8',x+110,150,40,230);
+  });
+  item(300, x=>{ for(let i=0;i<5;i++){ R('#f5e6c8',x+i*110,404,52,5); R('rgba(160,100,110,.35)',x+i*110+20,440,3,70); } });   // разметка и швы плит
+  item(640, x=>{ R('#3a2a4a',x+10,120,12,300); R('#ffd98a',x-10,108,52,16); R('rgba(255,217,138,.15)',x-30,124,92,60); });  // фонарь
+  item(700, x=>{ R('#3a2040',x,430,86,30); C('#3a2040',x+10,424,16); R('#3a2040',x+76,420,10,10); });                       // кот на тротуаре
+  if(S.car){                                                       // встречная машина: фары светят влево
+    const x = S.car.x;
+    P('rgba(255,245,200,.28)',[x,342,x-320,300,x-320,390]);
+    R('#2a1030',x,300,170,72); R('#6a3a7a',x+24,310,110,28); R('#fff6c8',x,336,14,14);
+  }
+  pc.restore();
+  P('#9b5078',[0,528,470,290,470,600,0,600]);                      // подоконник / приборная панель
+  P('#7a3a62',[0,528,470,290,470,302,0,540]);
+  R('#a2607f',470,0,34,600);                                       // стойка окна
+
+  // --- САЛОН: стена, постер, бутылка, Ян ---
+  R('#e3b0c0',504,0,296,600); R('#b3b98a',772,0,28,130);
+  [[640,14,96,12],[660,30,12,50],[690,30,40,12],[700,50,12,40]].forEach(r=>R('#c4303a',r[0],r[1],r[2],r[3]));
+  R('#a6c8ec',545,70,46,72); R('#e8c08a',532,52,22,28);
+  R('#9b5078',504,420,296,180);                                    // спинка сиденья
+  P('#6a0f56',[520,300,800,284,800,540,500,540]);                  // худи
+  P('#5b2a9a',[590,288,800,296,800,336,650,322]);                  // шарф
+  pc.fillStyle = '#2c1a2e'; pc.beginPath(); pc.ellipse(640,168,126,106,0,0,7); pc.fill();   // волосы
+  pc.fillStyle = '#f0aeb3'; pc.beginPath(); pc.ellipse(702,200,82,98,0,0,7); pc.fill();     // лицо
+  P('#2c1a2e',[560,240,600,300,590,330,540,300]);                  // прядь у шеи
+  [[600,70],[650,52],[700,60],[745,80]].forEach(a=>P('#2c1a2e',[a[0]-24,110,a[0],a[1],a[0]+28,115])); // чёлка
+  // --- волосы: острые пряди сверху, чёлка на лоб, прядь у щеки и блики ---
+  [585,625,665,705,745].forEach((x,i)=>P('#2c1a2e',[x-16,84,x+(i%2?6:-6),50-(i%3)*6,x+18,84]));          // торчащие пряди макушки
+  P('#2c1a2e',[610,108,626,138,642,110]); P('#2c1a2e',[736,104,756,134,770,106]); P('#2c1a2e',[712,100,722,124,738,100]);   // чёлка на лоб
+  P('#2c1a2e',[772,128,792,172,788,246,768,196]);                                                         // прядь у края лица
+  P('#2c1a2e',[626,118,640,160,652,120]);
+  [[598,92,630,66,626,96],[648,84,676,60,672,90],[700,86,724,64,722,92]].forEach(a=>P('#4d3354',a));        // блики на прядях
+  pc.strokeStyle = '#4d3354'; pc.lineWidth = 4; pc.lineCap = 'round';
+  pc.beginPath(); pc.moveTo(560,150); pc.quadraticCurveTo(580,200,570,262); pc.stroke();                  // блик на заднем объёме волос
+  pc.beginPath(); pc.moveTo(782,140); pc.lineTo(787,200); pc.stroke(); pc.lineCap = 'butt';
+  // --- волосы: торчащие вихры, неровная чёлка, прядь у щеки, блики ---
+  P('#2c1a2e',[590,80,606,38,640,70]); P('#2c1a2e',[640,64,664,28,690,62]); P('#2c1a2e',[690,62,722,34,742,76]);
+  P('#2c1a2e',[700,100,742,112,722,150]); P('#2c1a2e',[640,104,676,110,664,148]);
+  P('#2c1a2e',[618,150,648,146,642,236,622,214]);
+  pc.lineCap = 'round'; pc.strokeStyle = '#5a3d68'; pc.lineWidth = 5;
+  [[[576,124],[606,84],[658,74]],[[600,150],[618,112],[664,102]],[[690,66],[716,56],[736,72]]].forEach(h=>{ pc.beginPath(); pc.moveTo(h[0][0],h[0][1]); pc.quadraticCurveTo(h[1][0],h[1][1],h[2][0],h[2][1]); pc.stroke(); });
+  pc.lineCap = 'butt';
+  // --- дружелюбное лицо: приподнятая мягкая бровь, большой глаз с бликами, румянец, улыбка ---
+  pc.fillStyle = '#f08a95'; pc.beginPath(); pc.ellipse(682,220,22,12,0,0,7); pc.fill();      // румянец
+  pc.fillStyle = '#e6d8f0'; pc.beginPath(); pc.ellipse(690,176,23,27,0,0,7); pc.fill();      // белок глаза
+  C('#7a6aa0',681,184,13); C('#241033',679,185,7);                                            // радужка и зрачок
+  C('#ffffff',675,178,4); C('#ffffff',686,192,2);                                             // блики
+  pc.lineCap = 'round'; pc.strokeStyle = '#2c1a2e'; pc.lineWidth = 6;
+  pc.beginPath(); pc.arc(690,178,26,Math.PI*1.12,Math.PI*1.85); pc.stroke();                  // верхнее веко
+  pc.lineWidth = 7; pc.beginPath(); pc.moveTo(656,148); pc.quadraticCurveTo(680,128,710,140); pc.stroke();  // бровь дугой
+  const sm = 7 + Math.min(S.trust,8)*.9;                                                    // чем больше доверия, тем шире улыбка
+  pc.strokeStyle = '#8a2a3a'; pc.lineWidth = 6;
+  pc.beginPath(); pc.moveTo(702,254); pc.quadraticCurveTo(720,254+sm,742,248); pc.stroke();   // улыбка
+  pc.lineWidth = 4; pc.beginPath(); pc.moveTo(744,246); pc.lineTo(748,241); pc.stroke();      // уголок-ямочка
+  R('#d9707a',762,212,10,8);                                                                  // маленький нос
+  [[664,214],[678,228],[694,214],[688,234],[704,226]].forEach(f=>R('#c05a28',f[0],f[1],5,5)); // веснушки
+  pc.lineCap = 'butt';
+  P('#7a2a22',[520,600,590,476,800,446,800,600]); P('#9a3a2e',[590,476,800,446,800,470,600,500]);   // коробка с посылкой
+  R('#74b0c8',740,510,60,90); R('#e02a3a',716,548,64,52); R('#f5e6c8',690,552,28,48);
+
+  // --- ПЛЕЕР С КАССЕТОЙ ---
+  P('#8a8aa0',[250,478,492,418,500,600,250,600]); P('#3a3648',[250,478,492,418,494,444,254,506]);
+  R('#e8dfd0',292,446,120,100);
+  [[322,490],[384,490]].forEach(r=>{                               // катушки вращаются, пока идёт запись
+    C('#1a1418',r[0],r[1],24); C('#e8dfd0',r[0],r[1],9);
+    const a = S.t*3; pc.strokeStyle = '#e8dfd0'; pc.lineWidth = 6;
+    for(let k=0;k<3;k++){ const q = a+k*2.1; pc.beginPath(); pc.moveTo(r[0],r[1]); pc.lineTo(r[0]+Math.cos(q)*20,r[1]+Math.sin(q)*20); pc.stroke(); }
+  });
+  R(TAPE_LED[S.tape],292,552,120,8);                               // цвет кассеты
+  C('#6a6aff',440,512,14); C('#6a6aff',462,512,14); P('#6a6aff',[428,518,474,518,451,544]);   // стикеры
+  C('#ffc870',432,566,14); C('#e060e0',398,586,13);
+  for(let i=0;i<5;i++) R('#3a3648',262+i*22,584,14,5);
+
+  // --- МИКРОФОН: трубка тянется от плеера к курсору, вокруг — зона записи ---
+  pc.lineCap = 'butt'; pc.strokeStyle = '#38444c'; pc.lineWidth = 18; pc.beginPath(); pc.moveTo(236,540); pc.lineTo(ptr.x,ptr.y); pc.stroke();
+  pc.strokeStyle = '#98aab8'; pc.lineWidth = 10; pc.beginPath(); pc.moveTo(236,540); pc.lineTo(ptr.x,ptr.y); pc.stroke();
+  C('#98aab8',ptr.x,ptr.y,16); C('#38444c',ptr.x,ptr.y,7);
+  pc.strokeStyle = ptr.down ? '#ff6b8a' : '#ffe0e6'; pc.lineWidth = 8;
+  pc.beginPath(); pc.arc(ptr.x,ptr.y,HIT_R,0,7); pc.stroke();
+
+  // --- МАРКЕРЫ ЗВУКА: розовые пульсирующие кольца + шкала записи ---
+  for(const m of S.ms){
+    if(m.done) continue;
+    const x = m.x+m.jx, y = m.y+m.jy, pu = (S.t*1.5)%1, col = m.pri ? '255,209,102' : '255,217,222';
+    pc.fillStyle = 'rgba(192,96,128,.55)'; pc.beginPath(); pc.arc(x,y,24,0,7); pc.fill();
+    pc.strokeStyle = 'rgba('+col+','+(1-pu)*.9+')'; pc.lineWidth = 8;
+    pc.beginPath(); pc.arc(x,y,16+pu*28,0,7); pc.stroke();
+    C('rgb('+col+')',x,y,8);
+    const hornNear = S.hornT>0 && Math.hypot(ptr.x-x, ptr.y-y) < HORN_R;
+    if(S.hornT>0){                                                  // зона опасности на время гудка
+      pc.strokeStyle = hornNear ? '#ff4060' : 'rgba(125,255,176,.8)'; pc.lineWidth = 5;
+      pc.beginPath(); pc.arc(x,y,HORN_R,0,7); pc.stroke();
+    }
+    pc.strokeStyle = S.hornT>0 ? (hornNear ? '#ff4060' : '#7dd0ff') : '#7dffb0'; pc.lineWidth = 12;
+    pc.beginPath(); pc.arc(x,y,30,-Math.PI/2,-Math.PI/2+m.p*Math.PI*2); pc.stroke();
+  }
+
+  // --- свет: блики на стекле, тёплый свет на Яне и фонаря, виньетка ---
+  P('rgba(255,240,250,.07)',[40,0,130,0,60,600,-30,600]); P('rgba(255,240,250,.05)',[200,0,250,0,180,600,130,600]);
+  const rg = (x,y,r,c)=>{ const q = pc.createRadialGradient(x,y,4,x,y,r); q.addColorStop(0,c); q.addColorStop(1,'rgba(255,200,150,0)'); pc.fillStyle = q; pc.fillRect(x-r,y-r,r*2,r*2); };
+  rg(690,190,230,'rgba(255,205,160,.22)');
+  item(640, x=>rg(x+16,116,150,'rgba(255,217,138,.28)'));
+  const vg = pc.createRadialGradient(400,300,170,400,300,520); vg.addColorStop(0,'rgba(20,0,30,0)'); vg.addColorStop(1,'rgba(20,0,30,.42)');
+  pc.fillStyle = vg; pc.fillRect(0,0,W,H);
+
+  // --- фильтр кассеты и вспышка фар ---
+  pc.fillStyle = TAPES[S.tape].tint; pc.fillRect(0,0,W,H);
+  if(S.flash>0){ pc.fillStyle = 'rgba(255,255,230,'+S.flash+')'; pc.fillRect(0,0,W,H); }
+
+  // --- вывод на главный холст без сглаживания ---
+  g.imageSmoothingEnabled = false; g.drawImage(lo,0,0,W,H);
+
+  // --- HUD (как в концепте) ---
+  g.fillStyle = '#fff3f6';
+  if(paused){ g.beginPath(); g.moveTo(30,22); g.lineTo(30,66); g.lineTo(66,44); g.fill(); }
+  else { g.fillRect(28,22,13,44); g.fillRect(50,22,13,44); }
+  txt('Диктофон: '+S.samples+'/'+STAGES.length, 90, 40, 14);
+  txt('семплов', 90, 66, 14);
+  const tm = 22*60+44+Math.floor(S.t/20), pad = n=>String(n).padStart(2,'0');
+  txt('Этап '+pad(Math.min(S.stage+1,STAGES.length))+'/'+pad(STAGES.length)+' | '+pad(Math.floor(tm/60)%24)+':'+pad(tm%60), W-18, 40, 14, 'right');
+  txt('♥ '+S.trust, W-18, 94, 11, 'right');
+  txt('Плеер: Кассета №'+(TK.indexOf(S.tape)+1), 18, 586, 12);
+  for(const m of S.ms){ if(m.done) continue;                       // подпись: какая кассета лучше для звука
+    txt((m.pri?'★ ':'')+(S.tape===m.fav?'♪ ':'🔇 ')+TAPES[m.fav].name, m.x+m.jx, m.y+m.jy-44, 9, 'center'); }
+  if(S.msgT>0) txt(S.msg, 235, 130, 15, 'center');
+  if(paused) txt('ПАУЗА', 235, 300, 22, 'center');
+}
+
+/* ============ ЦИКЛ ============ */
+let last = performance.now();
+function loop(now){
+  const dt = Math.min(.05, (now-last)/1000); last = now;
+  if(S.mode==='play' && !paused) update(dt);
+  if(!paused) updSnd(); draw(); requestAnimationFrame(loop);
+}
+
+ov.innerHTML = '<h1>Белый шум</h1>' +
+  '<p>Уровень 1: объездная дорога. Звукорежиссёрка Лина едет в ночном автобусе, рядом дремлет доставщик Ян. Исследуй отрезок спокойно.</p>' +
+  '<ul><li><b>Слушай:</b> каждый маркер за окном звучит; чем ближе микрофон, тем громче.</li>' +
+  '<li><b>Лови:</b> держи микрофон на маркере, пока шкала не заполнится — зазвучит пианино.</li>' +
+  '<li><b>Настраивай:</b> кассета меняет цвет сцены и музыку; «♪» у маркера — подходящая кассета, «🔇» — запись вдвое медленнее.</li>' +
+  '<li><b>Говори:</b> после каждого этапа можно ответить Яну или проигнорировать.</li>' +
+  '<li><b>Гудок:</b> убери микрофон от маркера, иначе потеряешь половину записи.</li></ul>' +
+  '<button class="main" id="go">Поехать</button>';
+document.getElementById('go').onclick = start;
+document.getElementById('rs').onclick = start;
+renderTapes();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
